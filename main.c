@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Nicholas J. Kain
+// Credit to David Rosca's wljoywake for the original concept
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <signal.h>
+#include <unistd.h>
+#include <libudev.h>
+#include <sys/mman.h>
+#include <sys/timerfd.h>
+#include <linux/input.h>
+#include <wayland-client.h>
+#include <nk/posix/safe_io.h>
+
+#define INPUTDEV_MAX 16
+#define INPUTDEV_FD_START 4
+#define FDS_MAX INPUTDEV_FD_START + INPUTDEV_MAX
+static struct pollfd fds[FDS_MAX];
+
+static volatile sig_atomic_t g_paused = false;
+static int g_timeout_sec = 30;
+
+enum filter_level {
+    FILTER_IDLE = 0, // so initialization is synchronized
+    FILTER_ALL, // conceptually level
+    FILTER_ACTIVE,
+};
+
+static enum filter_level flvl[FDS_MAX];
+static bool was_active[FDS_MAX]; // true if it was the device that set inhibit
+static bool filtering_all;
+
+static bool g_verbose;
+#define PRN(...) do { if (g_verbose) { printf(__VA_ARGS__); } } while (0)
+
+#define BITS_PER_LONG (sizeof(unsigned long) * 8)
+#define NBITS(x) ((((x) - 1) / BITS_PER_LONG) + 1)
+#define SET_BIT(arr, bit) ((arr)[(bit) / BITS_PER_LONG] |= (1UL << ((bit) % BITS_PER_LONG)))
+
+#include "xdg-shell-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+
+struct wayland_ctx {
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct zwlr_layer_shell_v1 *layer_shell;
+    struct zwp_idle_inhibit_manager_v1 *idle_manager;
+
+    struct wl_surface *surface;
+    struct zwlr_layer_surface_v1 *layer_surface;
+    struct wl_buffer *buffer;
+    struct zwp_idle_inhibitor_v1 *inhibitor;
+
+    int output_count;
+    bool want_inhibit;
+    bool configured;
+};
+static struct wayland_ctx wl_ctx;
+
+static struct wl_buffer *create_transparent_1x1_buffer(struct wl_shm *shm)
+{
+    constexpr off_t size = 4;
+    int fd = memfd_create("wl-inhibit-shm", MFD_CLOEXEC);
+    if (fd < 0) return NULL;
+
+    if (ftruncate(fd, size) < 0) {
+        close(fd);
+        return NULL;
+    }
+
+    // Memory is zero-initialized by memfd_create
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    return buf;
+}
+
+static void layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+                                    uint32_t serial, uint32_t w, uint32_t h)
+{
+    (void)w; (void)h;
+    struct wayland_ctx *ctx = data;
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+
+    if (!ctx->configured) {
+        ctx->configured = true;
+        wl_surface_attach(ctx->surface, ctx->buffer, 0, 0);
+        wl_surface_commit(ctx->surface);
+
+        if (ctx->want_inhibit) {
+            ctx->inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(
+                ctx->idle_manager, ctx->surface);
+            wl_display_flush(ctx->display);
+        }
+    }
+}
+
+static void layer_surface_rebuild(struct wayland_ctx *ctx);
+
+static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *surface)
+{
+    struct wayland_ctx *ctx = data;
+    (void)surface;
+
+    if (ctx->inhibitor) {
+        zwp_idle_inhibitor_v1_destroy(ctx->inhibitor);
+        ctx->inhibitor = NULL;
+    }
+    zwlr_layer_surface_v1_destroy(ctx->layer_surface);
+    ctx->layer_surface = NULL;
+    ctx->configured = false;
+
+    if (ctx->output_count > 0) layer_surface_rebuild(ctx);
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_listener = {
+    .configure = layer_surface_configure,
+    .closed = layer_surface_closed,
+};
+
+static void layer_surface_rebuild(struct wayland_ctx *ctx)
+{
+    if (!ctx->surface) return;
+
+    // Set empty input region so clicks/pointer events pass right through
+    struct wl_region *empty_region = wl_compositor_create_region(ctx->compositor);
+    wl_surface_set_input_region(ctx->surface, empty_region);
+    wl_region_destroy(empty_region);
+
+    // Attach to overlay layer with exclusive_zone = -1 (ignore panels/bars)
+    ctx->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+        ctx->layer_shell, ctx->surface, NULL,
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "gamepad-inhibit");
+
+    zwlr_layer_surface_v1_set_size(ctx->layer_surface, 1, 1);
+    zwlr_layer_surface_v1_set_exclusive_zone(ctx->layer_surface, -1);
+    zwlr_layer_surface_v1_add_listener(ctx->layer_surface, &layer_listener, ctx);
+
+    // Initial commit triggers the compositor's configure event
+    wl_surface_commit(ctx->surface);
+}
+
+#define MAX_OUTPUTS 32
+static uint32_t output_names[MAX_OUTPUTS];
+
+static void registry_global(void *data, struct wl_registry *reg,
+                            uint32_t name, const char *iface, uint32_t ver)
+{
+    (void)ver;
+    struct wayland_ctx *ctx = data;
+    if (!strcmp(iface, wl_output_interface.name)) {
+        ++ctx->output_count;
+        if (ctx->output_count == 1 && !ctx->layer_surface && ctx->idle_manager) {
+            layer_surface_rebuild(ctx);
+        }
+        for (size_t i = 0; i < MAX_OUTPUTS; ++i) {
+            if (!output_names[i]) output_names[i] = name;
+            break;
+        }
+    } else if (!strcmp(iface, wl_compositor_interface.name)) {
+        ctx->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4);
+    } else if (!strcmp(iface, wl_shm_interface.name)) {
+        ctx->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    } else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
+        ctx->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
+    } else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) {
+        ctx->idle_manager = wl_registry_bind(reg, name, &zwp_idle_inhibit_manager_v1_interface, 1);
+    }
+}
+
+static void registry_remove(void *data, struct wl_registry *reg, uint32_t name)
+{
+    (void)reg;
+    struct wayland_ctx *ctx = data;
+    for (size_t i = 0; i < MAX_OUTPUTS; ++i) {
+        if (output_names[i] == name) {
+            output_names[i] = 0;
+            --ctx->output_count;
+            break;
+        }
+    }
+}
+
+static const struct wl_registry_listener reg_listener = {
+    .global = registry_global,
+    .global_remove = registry_remove,
+};
+
+static void wayland_inhibit_destroy(struct wayland_ctx *ctx)
+{
+    if (!ctx->display) return;
+
+    if (ctx->inhibitor)     zwp_idle_inhibitor_v1_destroy(ctx->inhibitor);
+    if (ctx->layer_surface) zwlr_layer_surface_v1_destroy(ctx->layer_surface);
+    if (ctx->surface)       wl_surface_destroy(ctx->surface);
+    if (ctx->buffer)        wl_buffer_destroy(ctx->buffer);
+    if (ctx->idle_manager)  zwp_idle_inhibit_manager_v1_destroy(ctx->idle_manager);
+    if (ctx->layer_shell)   zwlr_layer_shell_v1_destroy(ctx->layer_shell);
+    if (ctx->shm)           wl_shm_destroy(ctx->shm);
+    if (ctx->compositor)    wl_compositor_destroy(ctx->compositor);
+    if (ctx->registry)      wl_registry_destroy(ctx->registry);
+
+    wl_display_disconnect(ctx->display);
+    bool old_wi = ctx->want_inhibit;
+    *ctx = (struct wayland_ctx){ .want_inhibit = old_wi };
+}
+
+// Initialize connection and map the 1x1 invisible layer surface
+static bool wayland_inhibit_init(struct wayland_ctx *ctx)
+{
+    bool old_wi = ctx->want_inhibit;
+    *ctx = (struct wayland_ctx){
+        .display = wl_display_connect(NULL),
+        .want_inhibit = old_wi,
+    };
+    if (!ctx->display) return false;
+
+    memset(output_names, 0, sizeof output_names);
+
+    ctx->registry = wl_display_get_registry(ctx->display);
+    wl_registry_add_listener(ctx->registry, &reg_listener, ctx);
+    wl_display_roundtrip(ctx->display);
+
+    if (!ctx->compositor || !ctx->shm || !ctx->layer_shell || !ctx->idle_manager) {
+        wayland_inhibit_destroy(ctx);
+        fprintf(stderr, "Compositor missing required Wayland globals\n");
+        return false;
+    }
+
+    if (ctx->buffer || ctx->surface) abort();
+    ctx->buffer = create_transparent_1x1_buffer(ctx->shm);
+    ctx->surface = wl_compositor_create_surface(ctx->compositor);
+
+    if (ctx->output_count > 0) {
+        layer_surface_rebuild(ctx);
+        wl_display_roundtrip(ctx->display); // make layer_surface_configure run now
+    }
+    return true;
+}
+
+static void wayland_set_inhibited(struct wayland_ctx *ctx, bool inhibit)
+{
+    ctx->want_inhibit = inhibit;
+    if (!ctx->display || !ctx->configured) return;
+
+    if (inhibit && !ctx->inhibitor) {
+        ctx->inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(
+            ctx->idle_manager, ctx->surface);
+        wl_display_flush(ctx->display);
+        PRN("+ set idle inhibitor\n");
+    } else if (!inhibit && ctx->inhibitor) {
+        zwp_idle_inhibitor_v1_destroy(ctx->inhibitor);
+        ctx->inhibitor = NULL;
+        wl_display_flush(ctx->display);
+        PRN("- unset idle inhibitor\n");
+    }
+}
+
+/*
+There are three levels of kernel event filtering.
+FILTER_ALL - Ignore all (EV_KEY, EV_ABS, EV_MSC, EV_REL)
+FILTER_IDLE - Permit EV_KEY buttons and Z/RZ + HAT0X/HAT0Y EV_ABS axes
+FILTER_ACTIVE - Permit EV_KEY and all EV_ABS axes
+
+The default background state is FILTER_IDLE.  If idle inhibit is
+engaged, filter state becomes FILTER_ALL and an expiration timer is
+armed.  When the timer expires, filter state becomes FILTER_ACTIVE and
+another expiration timer is armed.  If that timer expires, then the
+filter state becomes FILTER_IDLE.  It is also disarmed if idle inhibit
+is engaged, similar to filter state FILTER_IDLE.
+
+The total effect of this behavior is that when the device is in active
+use, it pays attention to analog stick events.  If it is not, then it
+ignores them.  The idea is to ensure the screensaver does not activate
+while the controller is in use, but also to minimize idle context
+switches when it is not.
+ */
+
+static void filter_all_ev(size_t slot, int fd)
+{
+    unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
+    struct input_mask mask = {
+        .codes_size = sizeof mask_bits,
+        .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
+    };
+
+    mask.type = EV_KEY; ioctl(fd, EVIOCSMASK, &mask);
+    mask.type = EV_ABS; ioctl(fd, EVIOCSMASK, &mask);
+    flvl[slot] = FILTER_ALL;
+}
+
+static void filter_idle_ev(size_t slot, int fd)
+{
+    unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
+    struct input_mask mask = {
+        .codes_size = sizeof mask_bits,
+        .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
+    };
+
+    // Buttons / D-Pad are allowed
+    memset(mask_bits, 0xff, sizeof mask_bits);
+    mask.type = EV_KEY; ioctl(fd, EVIOCSMASK, &mask);
+
+    memset(mask_bits, 0, sizeof mask_bits);
+    SET_BIT(mask_bits, ABS_Z);     // DS4 L2 trigger
+    SET_BIT(mask_bits, ABS_RZ);    // DS4 R2 trigger
+    SET_BIT(mask_bits, ABS_HAT0X); // DS4, RAP3 D-pad X
+    SET_BIT(mask_bits, ABS_HAT0Y); // DS4, RAP3 D-pad Y
+    mask.type = EV_ABS;
+    mask.codes_size = sizeof mask_bits;
+    mask.codes_ptr = (uint64_t)(uintptr_t)mask_bits;
+    ioctl(fd, EVIOCSMASK, &mask);
+    flvl[slot] = FILTER_IDLE;
+}
+
+static void filter_active_ev(size_t slot, int fd)
+{
+    unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
+    struct input_mask mask = {
+        .codes_size = sizeof mask_bits,
+        .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
+    };
+
+    // Buttons / D-Pad and Analog Axes are allowed
+    memset(mask_bits, 0xff, sizeof mask_bits);
+    mask.type = EV_KEY; ioctl(fd, EVIOCSMASK, &mask);
+    mask.type = EV_ABS; ioctl(fd, EVIOCSMASK, &mask);
+    flvl[slot] = FILTER_ACTIVE;
+}
+
+static void init_filter_ev(size_t slot, int fd)
+{
+    unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
+    struct input_mask mask = {
+        .codes_size = sizeof mask_bits,
+        .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
+    };
+    mask.type = EV_MSC; ioctl(fd, EVIOCSMASK, &mask);
+    mask.type = EV_REL; ioctl(fd, EVIOCSMASK, &mask);
+
+    filter_idle_ev(slot, fd);
+}
+
+static void apply_filter_state_all_devs(enum filter_level fl)
+{
+    for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
+        size_t slot = INPUTDEV_FD_START + i;
+        if (fds[slot].fd < 0) continue;
+
+        if (flvl[slot] == fl) continue;
+        switch (fl) {
+        case FILTER_IDLE: filter_idle_ev(slot, fds[slot].fd); break;
+        case FILTER_ALL: filter_all_ev(slot, fds[slot].fd); break;
+        case FILTER_ACTIVE: filter_active_ev(slot, fds[slot].fd); break;
+        }
+    }
+}
+
+static bool timer_expire_apply_filters(void)
+{
+    bool any_active = false;
+    for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
+        size_t slot = INPUTDEV_FD_START + i;
+        if (fds[slot].fd < 0) continue;
+
+        if (flvl[slot] == FILTER_ALL) {
+            if (was_active[slot]) {
+                filter_active_ev(slot, fds[slot].fd);
+                was_active[slot] = false;
+                any_active = true;
+                PRN(". dev%zu set FILTER_ACTIVE\n", slot);
+            } else {
+                filter_idle_ev(slot, fds[slot].fd);
+                PRN(". dev%zu set FILTER_IDLE\n", slot);
+            }
+        } else if (flvl[slot] == FILTER_ACTIVE) {
+            filter_idle_ev(slot, fds[slot].fd);
+            PRN(". dev%zu set FILTER_IDLE\n", slot);
+        }
+    }
+    if (any_active) {
+        timerfd_settime(fds[1].fd, 0, &(struct itimerspec){
+                .it_value.tv_sec = g_timeout_sec }, NULL);
+    }
+    return any_active;
+}
+
+static void add_device(struct udev_device *dev)
+{
+    const char *path = udev_device_get_syspath(dev);
+    const char *end = strrchr(path, '/');
+    if (!end || strncmp(end, "/event", 6)) return;
+
+    const char *inputdev = udev_device_get_property_value(dev, "ID_INPUT_JOYSTICK");
+    if (!inputdev || strcmp(inputdev, "1")) return;
+
+    char buf[1024];
+    int t = snprintf(buf, sizeof buf, "/dev/input%s", end);
+    if (t < 0) abort();
+
+    for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
+        size_t slot = INPUTDEV_FD_START + i;
+        if (fds[slot].fd >= 0) {
+            continue;
+        }
+        int fd = open(buf, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            perror("open");
+            return;
+        }
+        init_filter_ev(slot, fd);
+        if (filtering_all) filter_all_ev(slot, fd);
+        else if (was_active[slot]) filter_active_ev(slot, fd);
+        PRN(". added '%s' => [%d]\n", buf, fd);
+        fds[slot].fd = fd;
+        fds[slot].events = POLLIN | POLLERR | POLLHUP;
+        return;
+    }
+
+    fprintf(stderr, "Increase INPUTDEV_MAX: reached limit\n");
+}
+
+static void remove_device(int slot)
+{
+    if (fds[slot].fd >= 0) {
+        PRN(". removed [%d]\n", fds[slot].fd);
+        close(fds[slot].fd);
+        fds[slot].fd = -1;
+    }
+    was_active[slot] = false;
+    fds[slot].events = 0;
+    fds[slot].revents = 0;
+}
+
+static void udev_event(struct udev_device *dev)
+{
+    if (!dev) return;
+    const char *action = udev_device_get_action(dev);
+    if (action && !strcmp(action, "add")) add_device(dev);
+    udev_device_unref(dev);
+}
+
+static void input_timer_event(void)
+{
+    uint64_t expirations;
+    if (nk_posix_read(fds[1].fd, &expirations, sizeof(uint64_t)) < 0) return;
+    if (!timer_expire_apply_filters()) {
+        wayland_set_inhibited(&wl_ctx, false);
+    }
+    filtering_all = false;
+}
+
+static void wayland_reconnect_timer_event(void)
+{
+    uint64_t expirations;
+    if (nk_posix_read(fds[3].fd, &expirations, sizeof(uint64_t)) < 0) return;
+    if (!wl_ctx.display) {
+        if (wayland_inhibit_init(&wl_ctx)) {
+            fds[2].fd = wl_display_get_fd(wl_ctx.display);
+            fds[2].events = POLLIN;
+        } else {
+            wayland_inhibit_destroy(&wl_ctx);
+            timerfd_settime(fds[3].fd, 0, &(struct itimerspec){
+                    .it_value.tv_sec = 2 }, NULL);
+        }
+    }
+}
+
+static bool accept_event(int fd, struct input_event *ev)
+{
+    if (ev->type == EV_KEY || ev->type == EV_REL) {
+        PRN("* EV_KEY or EV_REL\n");
+        return true;
+    }
+    if (ev->type == EV_ABS) {
+        // Triggers
+        if (ev->code == ABS_Z || ev->code == ABS_RZ) {
+            PRN("* EV_ABS: ABS_Z or ABS_RZ\n");
+            return true;
+        }
+        // D-Pad
+        if (ev->code == ABS_HAT0X || ev->code == ABS_HAT0Y) {
+            PRN("* EV_ABS: ABS_HAT0X or ABS_HAT0Y\n");
+            return true;
+        }
+        // Analog Sticks
+        if (ev->code == ABS_X || ev->code == ABS_Y || ev->code == ABS_RX || ev->code == ABS_RY) {
+            struct input_absinfo info;
+            if (ioctl(fd, EVIOCGABS((unsigned int)ev->code), &info)) {
+                return false;
+            }
+            int fuzz = (info.maximum - info.minimum) / 4;
+            bool not_deadzone = ev->value < info.minimum + fuzz || ev->value > info.maximum - fuzz;
+            if (not_deadzone) PRN("* EV_ABS: ABS_X or ABS_Y or ABS_RX or ABS_RY\n");
+            return not_deadzone;
+        }
+    }
+    return false;
+}
+
+static void device_event(int dev)
+{
+    if (fds[dev].revents & (POLLERR | POLLHUP)) {
+        remove_device(dev);
+        return;
+    }
+    ssize_t ret = 0;
+    bool accepted = false;
+    struct input_event ev[128];
+    while ((ret = nk_posix_read(fds[dev].fd, ev, sizeof ev)) > 0) {
+        if (ret < 0 && errno == ENODEV) {
+            remove_device(dev);
+            return;
+        }
+        if (accepted || g_paused) continue;
+        for (size_t i = 0; i < (size_t)ret / sizeof(struct input_event); ++i) {
+            if (!accept_event(fds[dev].fd, &ev[i])) continue;
+
+            timerfd_settime(fds[1].fd, 0, &(struct itimerspec){
+                    .it_value.tv_sec = g_timeout_sec }, NULL);
+            apply_filter_state_all_devs(FILTER_ALL);
+            filtering_all = true;
+            was_active[dev] = true;
+            wayland_set_inhibited(&wl_ctx, true);
+            accepted = true;
+            break;
+        }
+    }
+}
+
+static void print_help(const char *execname)
+{
+    const char *p = strrchr(execname, '/');
+    printf("wl-input-anti-idle v" PROG_VERSION "\n");
+    printf("Copyright 2026 Nicholas J. Kain, licensed under GPLv3\n");
+    printf("Usage: %s [options]\n", p ? p : execname);
+    printf("\n");
+    printf("Options:\n");
+    printf("  -t TIMEOUT_SECONDS    Set idle inhibit timeout\n");
+    printf("  -h --help             Show this help message\n");
+    printf("  -v --verbose          Print a trace of actions taken\n");
+}
+
+static void sig_handler(int sig)
+{
+    switch (sig) {
+    case SIGUSR1: g_paused = true; break;
+    case SIGUSR2: g_paused = false; break;
+    default: break;
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    struct sigaction sig = { .sa_handler = sig_handler };
+    sigemptyset(&sig.sa_mask);
+    sigaction(SIGUSR1, &sig, NULL);
+    sigaction(SIGUSR2, &sig, NULL);
+
+    for (int i = 0; i < FDS_MAX; ++i) fds[i].fd = -1;
+
+    static const struct option long_options[] = {
+        {"timeout", 1, NULL, 't'},
+        {"verbose", 0, NULL, 'v'},
+        {"help", 0, NULL, 'h'},
+        {NULL, 0, NULL, 0},
+    };
+    for (;;) {
+        int c = getopt_long(argc, argv, "t:vhV", long_options, NULL);
+        if (c == -1) break;
+        switch (c) {
+        case 't': {
+            int s = atoi(optarg);
+            if (s > 0) g_timeout_sec = s;
+            break;
+        }
+        case 'v': g_verbose = true; break;
+        case 'h': print_help(argv[0]); exit(EXIT_SUCCESS); break;
+        default: break;
+        }
+    }
+
+    struct udev *u = udev_new();
+    struct udev_enumerate *enumerate = udev_enumerate_new(u);
+    udev_enumerate_add_match_subsystem(enumerate, "input");
+    udev_enumerate_scan_devices(enumerate);
+    struct udev_list_entry *devices = udev_enumerate_get_list_entry(enumerate);
+    struct udev_list_entry *dev_list_entry;
+    udev_list_entry_foreach(dev_list_entry, devices) {
+        const char *path = udev_list_entry_get_name(dev_list_entry);
+        struct udev_device *dev = udev_device_new_from_syspath(u, path);
+        add_device(dev);
+        udev_device_unref(dev);
+    }
+    udev_enumerate_unref(enumerate);
+    struct udev_monitor *monitor = udev_monitor_new_from_netlink(u, "udev");
+    udev_monitor_filter_add_match_subsystem_devtype(monitor, "input", NULL);
+    udev_monitor_enable_receiving(monitor);
+    fds[0].fd = udev_monitor_get_fd(monitor);
+    fds[0].events = POLLIN;
+
+    fds[1].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
+    fds[1].events = POLLIN;
+    fds[3].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
+    fds[3].events = POLLIN;
+
+    if (wayland_inhibit_init(&wl_ctx)) {
+        fds[2].fd = wl_display_get_fd(wl_ctx.display);
+        fds[2].events = POLLIN;
+    } else {
+        wayland_inhibit_destroy(&wl_ctx);
+        timerfd_settime(fds[3].fd, 0, &(struct itimerspec){
+                .it_value.tv_sec = 2 }, NULL);
+    }
+
+poll_loop:
+    for (;;) {
+        if (wl_ctx.display) {
+            while (wl_display_prepare_read(wl_ctx.display)) {
+                if (wl_display_dispatch_pending(wl_ctx.display) < 0) goto wl_disconnected;
+            }
+            if (wl_display_flush(wl_ctx.display) < 0 && errno != EAGAIN) {
+                wl_display_cancel_read(wl_ctx.display);
+                goto wl_disconnected;
+            }
+        }
+        int ret = poll(fds, FDS_MAX, -1);
+        if (ret == 0) continue;
+        if (ret == -1 && errno != EINTR) abort();
+        if (ret == -1 && errno == EINTR) goto wl_signal;
+        if (fds[0].revents) {
+            struct udev_device *dev;
+            while ((dev = udev_monitor_receive_device(monitor))) udev_event(dev);
+        }
+        if (fds[1].revents) input_timer_event();
+        if (fds[3].revents) wayland_reconnect_timer_event();
+        for (int i = INPUTDEV_FD_START; i < FDS_MAX; ++i) {
+            if (fds[i].revents) device_event(i);
+        }
+        if (wl_ctx.display) {
+            if (fds[2].revents & (POLLERR|POLLHUP|POLLNVAL)) {
+                wl_display_cancel_read(wl_ctx.display);
+                goto wl_disconnected;
+            }
+            if (fds[2].revents & POLLIN) {
+                if (wl_display_read_events(wl_ctx.display) < 0
+                    || wl_display_dispatch_pending(wl_ctx.display) < 0) {
+                    goto wl_disconnected;
+                }
+            } else {
+                wl_display_cancel_read(wl_ctx.display);
+            }
+        }
+    }
+    if (wl_ctx.display) wl_display_disconnect(wl_ctx.display);
+    return 0;
+wl_disconnected:
+    wayland_inhibit_destroy(&wl_ctx);
+    fds[2].fd = -1;
+    fds[2].events = 0;
+    timerfd_settime(fds[3].fd, 0, &(struct itimerspec){
+            .it_value.tv_sec = 2 }, NULL);
+    goto poll_loop;
+wl_signal:
+    if (wl_ctx.display) {
+        if (g_paused && wl_ctx.want_inhibit)
+            wayland_set_inhibited(&wl_ctx, false);
+        wl_display_cancel_read(wl_ctx.display);
+    }
+    goto poll_loop;
+}
