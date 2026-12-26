@@ -60,14 +60,14 @@ All of my controllers I have tested to just work, so the
 out-of-the-box compatability should be decent.
 
 Some of the details may vary depending on what actual controller
-devices you are using.  Not all devices map to the EV_ABS axes that I
+devices you are using.  Not all devices map to the `EV_ABS` axes that I
 have chosen -- but they are correct for the controllers that I use.
 If things don't work properly for you, the place to check first in the
-source code are the filter_*() and accept_event() functions,
-particularly the parts that handle particular ABS_* axes.
+source code are the `filter_()` and `accept_event()` functions,
+particularly the parts that handle particular `ABS_` axes.
 
-filter_*() have the responsbility of making the kernel filter
-out events before they reach userspace.  accept_event() is
+`filter_()` have the responsbility of making the kernel filter
+out events before they reach userspace.  `accept_event()` is
 where the userspace notification events are processed and
 deadzone ranges are applied.
 
