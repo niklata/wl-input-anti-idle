@@ -52,6 +52,10 @@ screensaver activation time.  Unnecessarily low values will cause
 wl-input-anti-idle to burn more idle CPU than is necessary but will
 have no other ill effects.
 
+If it works well for you and you are using sway, then I suggest adding
+`exec wl-input-anti-idle` to your `~/.config/sway/config` so that it
+is run as a subprocess of sway on startup.
+
 ## Device Compatibility
 
 Pure dpad controllers and arcade sticks should just work.  Controllers
