@@ -20,15 +20,25 @@
 #include <wayland-client.h>
 #include <nk/posix/safe_io.h>
 
+// Increase if your machine has more controller devices
+// Keep in mind that Steam input will create virtual
+// controller devices, too, if you use it.
+#define INPUTDEV_MAX 16
+
 enum filter_level {
     FILTER_IDLE = 0, // so initialization is synchronized
     FILTER_ALL, // conceptually level
     FILTER_ACTIVE,
 };
 
-#define INPUTDEV_MAX 16
-#define INPUTDEV_FD_START 5
-#define FDS_MAX INPUTDEV_FD_START + INPUTDEV_MAX
+#define FDS_SIGPIPE 0
+#define FDS_UDEV 1
+#define FDS_INPUT_TIMER 2
+#define FDS_WL_RECON_TIMER 3
+#define FDS_WL 4
+#define FDS_START 5
+#define FDS_MAX FDS_START + INPUTDEV_MAX
+
 static struct pollfd fds[FDS_MAX];
 static enum filter_level flvl[FDS_MAX];
 
@@ -358,7 +368,7 @@ static void init_filter_ev(size_t slot, int fd)
 static void apply_filter_state_all_devs(enum filter_level fl)
 {
     for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
-        size_t slot = INPUTDEV_FD_START + i;
+        size_t slot = FDS_START + i;
         if (fds[slot].fd < 0) continue;
 
         if (flvl[slot] == fl) continue;
@@ -374,7 +384,7 @@ static bool timer_expire_apply_filters(void)
 {
     bool any_active = false;
     for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
-        size_t slot = INPUTDEV_FD_START + i;
+        size_t slot = FDS_START + i;
         if (fds[slot].fd < 0) continue;
 
         if (flvl[slot] == FILTER_ALL) {
@@ -393,7 +403,7 @@ static bool timer_expire_apply_filters(void)
         }
     }
     if (any_active) {
-        timerfd_settime(fds[1].fd, 0, &(struct itimerspec){
+        timerfd_settime(fds[FDS_INPUT_TIMER].fd, 0, &(struct itimerspec){
                 .it_value.tv_sec = g_timeout_sec }, NULL);
     }
     return any_active;
@@ -413,7 +423,7 @@ static void add_device(struct udev_device *dev)
     if (t < 0) abort();
 
     for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
-        size_t slot = INPUTDEV_FD_START + i;
+        size_t slot = FDS_START + i;
         if (fds[slot].fd >= 0) {
             continue;
         }
@@ -434,7 +444,7 @@ static void add_device(struct udev_device *dev)
     fprintf(stderr, "Increase INPUTDEV_MAX: reached limit\n");
 }
 
-static void remove_device(int slot)
+static void remove_device(size_t slot)
 {
     if (fds[slot].fd >= 0) {
         PRN(". removed [%d]\n", fds[slot].fd);
@@ -457,7 +467,7 @@ static void udev_event(struct udev_device *dev)
 static void input_timer_event(void)
 {
     uint64_t expirations;
-    if (nk_posix_read(fds[1].fd, &expirations, sizeof(uint64_t)) < 0) return;
+    if (nk_posix_read(fds[FDS_INPUT_TIMER].fd, &expirations, sizeof(uint64_t)) < 0) return;
     if (!timer_expire_apply_filters()) {
         wayland_set_inhibited(&wl_ctx, false);
     }
@@ -467,14 +477,14 @@ static void input_timer_event(void)
 static void wayland_reconnect_timer_event(void)
 {
     uint64_t expirations;
-    if (nk_posix_read(fds[3].fd, &expirations, sizeof(uint64_t)) < 0) return;
+    if (nk_posix_read(fds[FDS_WL_RECON_TIMER].fd, &expirations, sizeof(uint64_t)) < 0) return;
     if (!wl_ctx.display) {
         if (wayland_inhibit_init(&wl_ctx)) {
-            fds[2].fd = wl_display_get_fd(wl_ctx.display);
-            fds[2].events = POLLIN;
+            fds[FDS_WL].fd = wl_display_get_fd(wl_ctx.display);
+            fds[FDS_WL].events = POLLIN;
         } else {
             wayland_inhibit_destroy(&wl_ctx);
-            timerfd_settime(fds[3].fd, 0, &(struct itimerspec){
+            timerfd_settime(fds[FDS_WL_RECON_TIMER].fd, 0, &(struct itimerspec){
                     .it_value.tv_sec = 2 }, NULL);
         }
     }
@@ -512,29 +522,29 @@ static bool accept_event(int fd, struct input_event *ev)
     return false;
 }
 
-static void device_event(int dev)
+static void device_event(size_t slot)
 {
-    if (fds[dev].revents & (POLLERR | POLLHUP)) {
-        remove_device(dev);
+    if (fds[slot].revents & (POLLERR | POLLHUP)) {
+        remove_device(slot);
         return;
     }
     ssize_t ret = 0;
     bool accepted = false;
     struct input_event ev[128];
-    while ((ret = nk_posix_read(fds[dev].fd, ev, sizeof ev)) > 0) {
+    while ((ret = nk_posix_read(fds[slot].fd, ev, sizeof ev)) > 0) {
         if (ret < 0 && errno == ENODEV) {
-            remove_device(dev);
+            remove_device(slot);
             return;
         }
         if (accepted || g_paused) continue;
         for (size_t i = 0; i < (size_t)ret / sizeof(struct input_event); ++i) {
-            if (!accept_event(fds[dev].fd, &ev[i])) continue;
+            if (!accept_event(fds[slot].fd, &ev[i])) continue;
 
-            timerfd_settime(fds[1].fd, 0, &(struct itimerspec){
+            timerfd_settime(fds[FDS_INPUT_TIMER].fd, 0, &(struct itimerspec){
                     .it_value.tv_sec = g_timeout_sec }, NULL);
             apply_filter_state_all_devs(FILTER_ALL);
             filtering_all = true;
-            was_active[dev] = true;
+            was_active[slot] = true;
             wayland_set_inhibited(&wl_ctx, true);
             accepted = true;
             break;
@@ -633,8 +643,8 @@ int main(int argc, char *argv[])
 
     for (int i = 0; i < FDS_MAX; ++i) fds[i].fd = -1;
     init_signals();
-    fds[4].fd = pipefd[0];
-    fds[4].events = POLLIN;
+    fds[FDS_SIGPIPE].fd = pipefd[0];
+    fds[FDS_SIGPIPE].events = POLLIN;
 
     struct udev *u = udev_new();
     struct udev_enumerate *enumerate = udev_enumerate_new(u);
@@ -652,20 +662,20 @@ int main(int argc, char *argv[])
     struct udev_monitor *monitor = udev_monitor_new_from_netlink(u, "udev");
     udev_monitor_filter_add_match_subsystem_devtype(monitor, "input", NULL);
     udev_monitor_enable_receiving(monitor);
-    fds[0].fd = udev_monitor_get_fd(monitor);
-    fds[0].events = POLLIN;
+    fds[FDS_UDEV].fd = udev_monitor_get_fd(monitor);
+    fds[FDS_UDEV].events = POLLIN;
 
-    fds[1].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
-    fds[1].events = POLLIN;
-    fds[3].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
-    fds[3].events = POLLIN;
+    fds[FDS_INPUT_TIMER].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
+    fds[FDS_INPUT_TIMER].events = POLLIN;
+    fds[FDS_WL_RECON_TIMER].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
+    fds[FDS_WL_RECON_TIMER].events = POLLIN;
 
     if (wayland_inhibit_init(&wl_ctx)) {
-        fds[2].fd = wl_display_get_fd(wl_ctx.display);
-        fds[2].events = POLLIN;
+        fds[FDS_WL].fd = wl_display_get_fd(wl_ctx.display);
+        fds[FDS_WL].events = POLLIN;
     } else {
         wayland_inhibit_destroy(&wl_ctx);
-        timerfd_settime(fds[3].fd, 0, &(struct itimerspec){
+        timerfd_settime(fds[FDS_WL_RECON_TIMER].fd, 0, &(struct itimerspec){
                 .it_value.tv_sec = 2 }, NULL);
     }
 
@@ -684,22 +694,22 @@ poll_loop:
         if (ret == 0) continue;
         if (ret == -1 && errno != EINTR) abort();
         if (ret == -1 && errno == EINTR) goto wl_signal;
-        if (fds[4].revents) process_signals();
-        if (fds[0].revents) {
+        if (fds[FDS_SIGPIPE].revents) process_signals();
+        if (fds[FDS_UDEV].revents) {
             struct udev_device *dev;
             while ((dev = udev_monitor_receive_device(monitor))) udev_event(dev);
         }
-        if (fds[1].revents) input_timer_event();
-        if (fds[3].revents) wayland_reconnect_timer_event();
-        for (int i = INPUTDEV_FD_START; i < FDS_MAX; ++i) {
+        if (fds[FDS_INPUT_TIMER].revents) input_timer_event();
+        if (fds[FDS_WL_RECON_TIMER].revents) wayland_reconnect_timer_event();
+        for (size_t i = FDS_START; i < FDS_MAX; ++i) {
             if (fds[i].revents) device_event(i);
         }
         if (wl_ctx.display) {
-            if (fds[2].revents & (POLLERR|POLLHUP|POLLNVAL)) {
+            if (fds[FDS_WL].revents & (POLLERR|POLLHUP|POLLNVAL)) {
                 wl_display_cancel_read(wl_ctx.display);
                 goto wl_disconnected;
             }
-            if (fds[2].revents & POLLIN) {
+            if (fds[FDS_WL].revents & POLLIN) {
                 if (wl_display_read_events(wl_ctx.display) < 0
                     || wl_display_dispatch_pending(wl_ctx.display) < 0) {
                     goto wl_disconnected;
@@ -715,9 +725,9 @@ poll_loop:
     return 0;
 wl_disconnected:
     wayland_inhibit_destroy(&wl_ctx);
-    fds[2].fd = -1;
-    fds[2].events = 0;
-    timerfd_settime(fds[3].fd, 0, &(struct itimerspec){
+    fds[FDS_WL].fd = -1;
+    fds[FDS_WL].events = 0;
+    timerfd_settime(fds[FDS_WL_RECON_TIMER].fd, 0, &(struct itimerspec){
             .it_value.tv_sec = 2 }, NULL);
     goto poll_loop;
 wl_signal:
