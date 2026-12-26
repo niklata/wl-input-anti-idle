@@ -7,16 +7,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <errno.h>
 #include <poll.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <getopt.h>
 #include <signal.h>
 #include <unistd.h>
 #include <libudev.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <linux/input.h>
+#include <linux/netlink.h>
 #include <wayland-client.h>
 #include <nk/posix/safe_io.h>
 
@@ -41,12 +45,14 @@ enum filter_level {
 
 static struct pollfd fds[FDS_MAX];
 static enum filter_level flvl[FDS_MAX];
+static dev_t slot_rdev[INPUTDEV_MAX];
 
 static int g_timeout_sec = 30;
 static int pipefd[2];
 
 static bool was_active[FDS_MAX]; // true if it was the device that set inhibit
 static bool filtering_all;
+static bool using_udev_group = false;
 
 static bool g_paused;
 static bool g_verbose;
@@ -54,7 +60,8 @@ static bool g_verbose;
 
 #define BITS_PER_LONG (sizeof(unsigned long) * 8)
 #define NBITS(x) ((((x) - 1) / BITS_PER_LONG) + 1)
-#define SET_BIT(arr, bit) ((arr)[(bit) / BITS_PER_LONG] |= (1UL << ((bit) % BITS_PER_LONG)))
+#define TEST_BIT(arr, bit) (((arr)[(unsigned long)(bit) / BITS_PER_LONG] >> ((unsigned long)(bit) % BITS_PER_LONG)) & 1)
+#define SET_BIT(arr, bit) ((arr)[(unsigned long)(bit) / BITS_PER_LONG] |= (1UL << ((unsigned long)(bit) % BITS_PER_LONG)))
 
 #include "xdg-shell-client-protocol.h"
 #include "idle-inhibit-unstable-v1-client-protocol.h"
@@ -409,59 +416,160 @@ static bool timer_expire_apply_filters(void)
     return any_active;
 }
 
-static void add_device(struct udev_device *dev)
+static bool is_already_open(dev_t rdev)
 {
-    const char *path = udev_device_get_syspath(dev);
-    const char *end = strrchr(path, '/');
-    if (!end || strncmp(end, "/event", 6)) return;
+    for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
+        if (fds[FDS_START + i].fd >= 0 && slot_rdev[i] == rdev) return true;
+    }
+    return false;
+}
 
-    const char *inputdev = udev_device_get_property_value(dev, "ID_INPUT_JOYSTICK");
-    if (!inputdev || strcmp(inputdev, "1")) return;
+static bool is_joystick(int fd)
+{
+    unsigned long evbit[NBITS(EV_MAX)] = {0};
+    unsigned long keybit[NBITS(KEY_MAX)] = {0};
 
-    char buf[1024];
-    int t = snprintf(buf, sizeof buf, "/dev/input%s", end);
+    if (ioctl(fd, EVIOCGBIT(0, sizeof evbit), evbit) < 0) return false;
+    if (!TEST_BIT(evbit, EV_KEY)) return false;
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keybit), keybit) < 0) return false;
+
+    for (int btn = BTN_JOYSTICK; btn <= BTN_THUMBR; btn++) {
+        if (TEST_BIT(keybit, btn)) return true;
+    }
+    for (int btn = BTN_DPAD_UP; btn <= BTN_DPAD_RIGHT; btn++) {
+        if (TEST_BIT(keybit, btn)) return true;
+    }
+    return false;
+}
+
+static void add_event_device(const char *event_name)
+{
+    if (strncmp(event_name, "event", 5) != 0 || event_name[5] < '0' || event_name[5] > '9')
+        return;
+
+    char path[1024];
+    int t = snprintf(path, sizeof path, "/dev/input/%s", event_name);
     if (t < 0) abort();
+
+    // If not root, keyboards/mice/power buttons will fail here with EACCES.
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISCHR(st.st_mode) || is_already_open(st.st_rdev)) {
+        close(fd);
+        return;
+    }
+
+    if (!is_joystick(fd)) {
+        close(fd);
+        return;
+    }
 
     for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
         size_t slot = FDS_START + i;
-        if (fds[slot].fd >= 0) {
-            continue;
-        }
-        int fd = open(buf, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) {
-            perror("open");
-            return;
-        }
+        if (fds[slot].fd >= 0) continue;
+
         init_filter_ev(slot, fd);
         if (filtering_all) filter_all_ev(slot, fd);
         else if (was_active[slot]) filter_active_ev(slot, fd);
-        PRN(". added '%s' => [%d]\n", buf, fd);
+        PRN(". added '%s' => [%d]\n", path, fd);
+        slot_rdev[i] = st.st_rdev;
         fds[slot].fd = fd;
         fds[slot].events = POLLIN | POLLERR | POLLHUP;
         return;
     }
 
+    close(fd);
     fprintf(stderr, "Increase INPUTDEV_MAX: reached limit\n");
 }
 
-static void remove_device(size_t slot)
+static void remove_device_slot(size_t slot)
 {
     if (fds[slot].fd >= 0) {
-        PRN(". removed [%d]\n", fds[slot].fd);
+        PRN(". removed slot %zu => [%d]\n", slot, fds[slot].fd);
         close(fds[slot].fd);
         fds[slot].fd = -1;
+        slot_rdev[slot - FDS_START] = 0;
     }
     was_active[slot] = false;
     fds[slot].events = 0;
     fds[slot].revents = 0;
 }
 
-static void udev_event(struct udev_device *dev)
+static int init_input_monitor(void)
 {
-    if (!dev) return;
-    const char *action = udev_device_get_action(dev);
-    if (action && !strcmp(action, "add")) add_device(dev);
-    udev_device_unref(dev);
+    using_udev_group = access("/run/udev/control", F_OK) == 0;
+
+    int nl_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    if (nl_fd < 0) {
+        perror("socket");
+        return -1;
+    }
+
+    struct sockaddr_nl addr = {
+        .nl_family = AF_NETLINK,
+        .nl_groups = using_udev_group ? 2 : 1,
+    };
+
+    if (bind(nl_fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+        perror("bind");
+        close(nl_fd);
+        return -1;
+    }
+
+    DIR *dir = opendir("/sys/class/input");
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir))) add_event_device(ent->d_name);
+        closedir(dir);
+    }
+
+    return nl_fd;
+}
+
+static void handle_netlink_events(int nl_fd)
+{
+    char buf[8192];
+    ssize_t len;
+
+    while ((len = recv(nl_fd, buf, sizeof buf - 1, 0)) > 0) {
+        buf[len] = '\0';
+
+        ssize_t i = 0;
+        if (len > 40 && memcmp(buf, "libudev", 8) == 0) {
+            uint32_t props_off;
+            memcpy(&props_off, buf + 16, sizeof props_off);
+            if (props_off < (uint32_t)len) i = props_off;
+        } else {
+            // skip first "ACTION@DEVPATH" line in raw kernel msgs
+            size_t buf_len = strlen(buf);
+            if (buf_len > SSIZE_MAX - 1) abort();
+            i = (ssize_t)buf_len + 1;
+        }
+
+        bool is_add = false;
+        bool is_input = false;
+        bool is_joy = false;
+        const char *devname = NULL;
+
+        while (i < len) {
+            const char *line = buf + i;
+            size_t line_len = strlen(line);
+            if (line_len > SSIZE_MAX - 1) abort();
+            i += (ssize_t)line_len + 1;
+
+            if (strcmp(line, "ACTION=add") == 0) is_add = true;
+            else if (strcmp(line, "SUBSYSTEM=input") == 0) is_input = true;
+            else if (strcmp(line, "ID_INPUT_JOYSTICK=1") == 0) is_joy = true;
+            else if (strncmp(line, "DEVNAME=/dev/input/", 19) == 0) devname = line + 19;
+            else if (strncmp(line, "DEVNAME=input/", 14) == 0) devname = line + 14;
+        }
+
+        if (is_add && is_input && devname && (!using_udev_group || is_joy)) {
+            add_event_device(devname);
+        }
+    }
 }
 
 static void input_timer_event(void)
@@ -524,30 +632,33 @@ static bool accept_event(int fd, struct input_event *ev)
 
 static void device_event(size_t slot)
 {
-    if (fds[slot].revents & (POLLERR | POLLHUP)) {
-        remove_device(slot);
+    if (fds[slot].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        remove_device_slot(slot);
         return;
     }
-    ssize_t ret = 0;
-    bool accepted = false;
-    struct input_event ev[128];
-    while ((ret = nk_posix_read(fds[slot].fd, ev, sizeof ev)) > 0) {
-        if (ret < 0 && errno == ENODEV) {
-            remove_device(slot);
-            return;
-        }
-        if (accepted || g_paused) continue;
-        for (size_t i = 0; i < (size_t)ret / sizeof(struct input_event); ++i) {
-            if (!accept_event(fds[slot].fd, &ev[i])) continue;
+    if (fds[slot].revents & POLLIN) {
+        ssize_t ret = 0;
+        bool accepted = false;
+        struct input_event ev[128];
+        while ((ret = nk_posix_read(fds[slot].fd, ev, sizeof ev)) > 0) {
+            if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                remove_device_slot(slot);
+                return;
+            }
+            if (ret < 0) return;
+            if (accepted || g_paused) continue;
+            for (size_t i = 0; i < (size_t)ret / sizeof(struct input_event); ++i) {
+                if (!accept_event(fds[slot].fd, &ev[i])) continue;
 
-            timerfd_settime(fds[FDS_INPUT_TIMER].fd, 0, &(struct itimerspec){
-                    .it_value.tv_sec = g_timeout_sec }, NULL);
-            apply_filter_state_all_devs(FILTER_ALL);
-            filtering_all = true;
-            was_active[slot] = true;
-            wayland_set_inhibited(&wl_ctx, true);
-            accepted = true;
-            break;
+                timerfd_settime(fds[FDS_INPUT_TIMER].fd, 0, &(struct itimerspec){
+                        .it_value.tv_sec = g_timeout_sec }, NULL);
+                apply_filter_state_all_devs(FILTER_ALL);
+                filtering_all = true;
+                was_active[slot] = true;
+                wayland_set_inhibited(&wl_ctx, true);
+                accepted = true;
+                break;
+            }
         }
     }
 }
@@ -640,26 +751,12 @@ int main(int argc, char *argv[])
     init_signals();
     fds[FDS_SIGPIPE].fd = pipefd[0];
     fds[FDS_SIGPIPE].events = POLLIN;
-
-    struct udev *u = udev_new();
-    struct udev_enumerate *enumerate = udev_enumerate_new(u);
-    udev_enumerate_add_match_subsystem(enumerate, "input");
-    udev_enumerate_scan_devices(enumerate);
-    struct udev_list_entry *devices = udev_enumerate_get_list_entry(enumerate);
-    struct udev_list_entry *dev_list_entry;
-    udev_list_entry_foreach(dev_list_entry, devices) {
-        const char *path = udev_list_entry_get_name(dev_list_entry);
-        struct udev_device *dev = udev_device_new_from_syspath(u, path);
-        add_device(dev);
-        udev_device_unref(dev);
+    fds[FDS_UDEV].fd = init_input_monitor();
+    if (fds[FDS_UDEV].fd < 0) {
+        fprintf(stderr, "failed to open netlink socket to udev\n");
+        exit(EXIT_FAILURE);
     }
-    udev_enumerate_unref(enumerate);
-    struct udev_monitor *monitor = udev_monitor_new_from_netlink(u, "udev");
-    udev_monitor_filter_add_match_subsystem_devtype(monitor, "input", NULL);
-    udev_monitor_enable_receiving(monitor);
-    fds[FDS_UDEV].fd = udev_monitor_get_fd(monitor);
     fds[FDS_UDEV].events = POLLIN;
-
     fds[FDS_INPUT_TIMER].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
     fds[FDS_INPUT_TIMER].events = POLLIN;
     fds[FDS_WL_RECON_TIMER].fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK|TFD_CLOEXEC);
@@ -690,13 +787,13 @@ poll_loop:
         if (ret == -1 && errno != EINTR) abort();
         if (ret == -1 && errno == EINTR) goto wl_signal;
         if (fds[FDS_SIGPIPE].revents) process_signals();
-        if (fds[FDS_UDEV].revents) {
-            struct udev_device *dev;
-            while ((dev = udev_monitor_receive_device(monitor))) udev_event(dev);
+        if (fds[FDS_UDEV].revents & POLLIN) {
+            handle_netlink_events(fds[FDS_UDEV].fd);
         }
         if (fds[FDS_INPUT_TIMER].revents) input_timer_event();
         if (fds[FDS_WL_RECON_TIMER].revents) wayland_reconnect_timer_event();
         for (size_t i = FDS_START; i < FDS_MAX; ++i) {
+            if (fds[i].fd < 0) continue;
             if (fds[i].revents) device_event(i);
         }
         if (wl_ctx.display) {

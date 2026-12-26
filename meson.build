@@ -31,8 +31,6 @@ wl_client = dependency('wayland-client')
 lib_protocols = static_library('protocols', protocols_src + protocols_headers, dependencies: wl_client)
 protocols_dep = declare_dependency(link_with: lib_protocols, sources: protocols_headers)
 
-udev = dependency('libudev')
-
 executable('wl-input-anti-idle', ['nk/posix/safe_io.c', 'main.c'],
-           dependencies: [wl_client, udev, protocols_dep],
+           dependencies: [wl_client, protocols_dep],
            install: true)
