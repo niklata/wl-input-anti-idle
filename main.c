@@ -399,14 +399,14 @@ static bool timer_expire_apply_filters(void)
                 filter_active_ev(slot, fds[slot].fd);
                 was_active[slot] = false;
                 any_active = true;
-                PRN(". dev%zu set FILTER_ACTIVE\n", slot);
+                PRN(". [%d] set FILTER_ACTIVE\n", fds[slot].fd);
             } else {
                 filter_idle_ev(slot, fds[slot].fd);
-                PRN(". dev%zu set FILTER_IDLE\n", slot);
+                PRN(". [%d] set FILTER_IDLE\n", fds[slot].fd);
             }
         } else if (flvl[slot] == FILTER_ACTIVE) {
             filter_idle_ev(slot, fds[slot].fd);
-            PRN(". dev%zu set FILTER_IDLE\n", slot);
+            PRN(". [%d] set FILTER_IDLE\n", fds[slot].fd);
         }
     }
     if (any_active) {
