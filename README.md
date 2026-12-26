@@ -24,7 +24,6 @@ but I also occasionally test on KDE plasma.
 
 - Linux kernel
 - GCC or Clang
-- udev
 - wayland-protocol for building
 - A Wayland compositor that supports wlr-layer-shell-unstable-v1 (sway or wlroots compositors, KDE plasma, hyprland)
 
@@ -111,5 +110,6 @@ used to solve this issue.
 
 ## Portability
 
-Quite a lot of Linux APIs are used such as timerfd, memfd, evdev, and udev.
-But this is rather typical for any program that supports Wayland.
+Quite a lot of Linux APIs are used such as timerfd, memfd, evdev, and
+netlink/udev.  But this is rather typical for any program that
+supports Wayland.
