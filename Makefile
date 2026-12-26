@@ -1,7 +1,7 @@
 .PHONY: generate release debug test
 
 generate:
-	meson setup b/release --buildtype=release
+	meson setup b/release --buildtype=release -Db_lto=true
 	meson setup b/debug --buildtype=debugoptimized -Db_sanitize=address,undefined
 
 release:
