@@ -555,7 +555,7 @@ static void handle_netlink_events(int nl_fd)
         buf[len] = '\0';
 
         ssize_t i = 0;
-        if (len > 40 && memcmp(buf, "libudev", 8) == 0) {
+        if (len > 40 && !memcmp(buf, "libudev", 8)) {
             uint32_t props_off;
             memcpy(&props_off, buf + 16, sizeof props_off);
             if (props_off < (uint32_t)len) i = props_off;
@@ -577,11 +577,11 @@ static void handle_netlink_events(int nl_fd)
             if (line_len > SSIZE_MAX - 1) abort();
             i += (ssize_t)line_len + 1;
 
-            if (strcmp(line, "ACTION=add") == 0) is_add = true;
-            else if (strcmp(line, "SUBSYSTEM=input") == 0) is_input = true;
-            else if (strcmp(line, "ID_INPUT_JOYSTICK=1") == 0) is_joy = true;
-            else if (strncmp(line, "DEVNAME=/dev/input/", 19) == 0) devname = line + 19;
-            else if (strncmp(line, "DEVNAME=input/", 14) == 0) devname = line + 14;
+            if (!strcmp(line, "ACTION=add")) is_add = true;
+            else if (!strcmp(line, "SUBSYSTEM=input")) is_input = true;
+            else if (!strcmp(line, "ID_INPUT_JOYSTICK=1")) is_joy = true;
+            else if (!strncmp(line, "DEVNAME=/dev/input/", 19)) devname = line + 19;
+            else if (!strncmp(line, "DEVNAME=input/", 14)) devname = line + 14;
         }
 
         if (is_add && is_input && devname && (!using_udev_group || is_joy)) {
@@ -801,7 +801,7 @@ poll_loop:
             }
         }
         int ret = poll(fds, FDS_MAX, -1);
-        if (ret == 0) continue;
+        if (!ret) continue;
         if (ret == -1 && errno != EINTR) abort();
         if (ret == -1 && errno == EINTR) goto wl_signal;
         if (fds[FDS_SIGPIPE].revents) process_signals();
