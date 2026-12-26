@@ -578,15 +578,10 @@ static void sig_handler(int sig)
 
 static void init_signals(void)
 {
-    if (pipe(pipefd) == -1) {
+    if (pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == -1) {
         perror("pipe");
         exit(EXIT_FAILURE);
     }
-    int flags = fcntl(pipefd[0], F_GETFL);
-    fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-    flags = fcntl(pipefd[1], F_GETFL);
-    fcntl(pipefd[1], F_SETFL, flags | O_NONBLOCK);
-
     struct sigaction sa = {
         .sa_handler = sig_handler,
         .sa_flags = SA_RESTART,
