@@ -497,6 +497,16 @@ static void remove_device_slot(size_t slot)
     fds[slot].revents = 0;
 }
 
+static void scan_input_devices(void)
+{
+    DIR *dir = opendir("/sys/class/input");
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir))) add_event_device(ent->d_name);
+        closedir(dir);
+    }
+}
+
 static int init_input_monitor(void)
 {
     using_udev_group = access("/run/udev/control", F_OK) == 0;
@@ -506,6 +516,8 @@ static int init_input_monitor(void)
         perror("socket");
         return -1;
     }
+    int rcvbuf = 256 * 1024;
+    setsockopt(nl_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
 
     struct sockaddr_nl addr = {
         .nl_family = AF_NETLINK,
@@ -518,22 +530,28 @@ static int init_input_monitor(void)
         return -1;
     }
 
-    DIR *dir = opendir("/sys/class/input");
-    if (dir) {
-        struct dirent *ent;
-        while ((ent = readdir(dir))) add_event_device(ent->d_name);
-        closedir(dir);
-    }
-
+    scan_input_devices();
     return nl_fd;
 }
 
 static void handle_netlink_events(int nl_fd)
 {
     char buf[8192];
-    ssize_t len;
 
-    while ((len = recv(nl_fd, buf, sizeof buf - 1, 0)) > 0) {
+    for (;;) {
+        ssize_t len = recv(nl_fd, buf, sizeof buf - 1, 0);
+        if (len < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == ENOBUFS) {
+                PRN("! netlink ENOBUFS: rescanning /sys/class/input\n");
+                scan_input_devices();
+                continue;
+            }
+            perror("recv");
+            break;
+        }
+        if (!len) break;
         buf[len] = '\0';
 
         ssize_t i = 0;
