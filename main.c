@@ -307,26 +307,28 @@ while the controller is in use, but also to minimize idle context
 switches when it is not.
  */
 
-static void filter_all_ev(size_t slot, int fd)
+static void filter_all_ev(size_t slot)
 {
     unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
     struct input_mask mask = {
         .codes_size = sizeof mask_bits,
         .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
     };
+    int fd = fds[slot].fd;
 
     mask.type = EV_KEY; ioctl(fd, EVIOCSMASK, &mask);
     mask.type = EV_ABS; ioctl(fd, EVIOCSMASK, &mask);
     flvl[slot] = FILTER_ALL;
 }
 
-static void filter_idle_ev(size_t slot, int fd)
+static void filter_idle_ev(size_t slot)
 {
     unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
     struct input_mask mask = {
         .codes_size = sizeof mask_bits,
         .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
     };
+    int fd = fds[slot].fd;
 
     // Buttons / D-Pad are allowed
     memset(mask_bits, 0xff, sizeof mask_bits);
@@ -344,13 +346,14 @@ static void filter_idle_ev(size_t slot, int fd)
     flvl[slot] = FILTER_IDLE;
 }
 
-static void filter_active_ev(size_t slot, int fd)
+static void filter_active_ev(size_t slot)
 {
     unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
     struct input_mask mask = {
         .codes_size = sizeof mask_bits,
         .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
     };
+    int fd = fds[slot].fd;
 
     // Buttons / D-Pad and Analog Axes are allowed
     memset(mask_bits, 0xff, sizeof mask_bits);
@@ -359,30 +362,32 @@ static void filter_active_ev(size_t slot, int fd)
     flvl[slot] = FILTER_ACTIVE;
 }
 
-static void init_filter_ev(size_t slot, int fd)
+static void init_filter_ev(size_t slot)
 {
     unsigned long mask_bits[NBITS(KEY_MAX)] = {0};
     struct input_mask mask = {
         .codes_size = sizeof mask_bits,
         .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
     };
+    int fd = fds[slot].fd;
     mask.type = EV_MSC; ioctl(fd, EVIOCSMASK, &mask);
     mask.type = EV_REL; ioctl(fd, EVIOCSMASK, &mask);
 
-    filter_idle_ev(slot, fd);
+    filter_idle_ev(slot);
 }
 
 static void apply_filter_state_all_devs(enum filter_level fl)
 {
     for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
         size_t slot = FDS_START + i;
-        if (fds[slot].fd < 0) continue;
+        int fd = fds[slot].fd;
+        if (fd < 0) continue;
 
         if (flvl[slot] == fl) continue;
         switch (fl) {
-        case FILTER_IDLE: filter_idle_ev(slot, fds[slot].fd); break;
-        case FILTER_ALL: filter_all_ev(slot, fds[slot].fd); break;
-        case FILTER_ACTIVE: filter_active_ev(slot, fds[slot].fd); break;
+        case FILTER_IDLE: filter_idle_ev(slot); break;
+        case FILTER_ALL: filter_all_ev(slot); break;
+        case FILTER_ACTIVE: filter_active_ev(slot); break;
         }
     }
 }
@@ -392,21 +397,22 @@ static bool timer_expire_apply_filters(void)
     bool any_active = false;
     for (size_t i = 0; i < INPUTDEV_MAX; ++i) {
         size_t slot = FDS_START + i;
-        if (fds[slot].fd < 0) continue;
+        int fd = fds[slot].fd;
+        if (fd < 0) continue;
 
         if (flvl[slot] == FILTER_ALL) {
             if (was_active[slot]) {
-                filter_active_ev(slot, fds[slot].fd);
+                filter_active_ev(slot);
                 was_active[slot] = false;
                 any_active = true;
-                PRN(". [%d] set FILTER_ACTIVE\n", fds[slot].fd);
+                PRN(". [%d] set FILTER_ACTIVE\n", fd);
             } else {
-                filter_idle_ev(slot, fds[slot].fd);
-                PRN(". [%d] set FILTER_IDLE\n", fds[slot].fd);
+                filter_idle_ev(slot);
+                PRN(". [%d] set FILTER_IDLE\n", fd);
             }
         } else if (flvl[slot] == FILTER_ACTIVE) {
-            filter_idle_ev(slot, fds[slot].fd);
-            PRN(". [%d] set FILTER_IDLE\n", fds[slot].fd);
+            filter_idle_ev(slot);
+            PRN(". [%d] set FILTER_IDLE\n", fd);
         }
     }
     if (any_active) {
@@ -470,13 +476,14 @@ static void add_event_device(const char *event_name)
         size_t slot = FDS_START + i;
         if (fds[slot].fd >= 0) continue;
 
-        init_filter_ev(slot, fd);
-        if (filtering_all) filter_all_ev(slot, fd);
-        else if (was_active[slot]) filter_active_ev(slot, fd);
-        PRN(". added '%s' => [%d]\n", path, fd);
         slot_rdev[i] = st.st_rdev;
         fds[slot].fd = fd;
         fds[slot].events = POLLIN | POLLERR | POLLHUP;
+
+        init_filter_ev(slot);
+        if (filtering_all) filter_all_ev(slot);
+        else if (was_active[slot]) filter_active_ev(slot);
+        PRN(". added '%s' => [%d]\n", path, fd);
         return;
     }
 
