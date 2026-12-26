@@ -20,24 +20,25 @@
 #include <wayland-client.h>
 #include <nk/posix/safe_io.h>
 
-#define INPUTDEV_MAX 16
-#define INPUTDEV_FD_START 4
-#define FDS_MAX INPUTDEV_FD_START + INPUTDEV_MAX
-static struct pollfd fds[FDS_MAX];
-
-static volatile sig_atomic_t g_paused = false;
-static int g_timeout_sec = 30;
-
 enum filter_level {
     FILTER_IDLE = 0, // so initialization is synchronized
     FILTER_ALL, // conceptually level
     FILTER_ACTIVE,
 };
 
+#define INPUTDEV_MAX 16
+#define INPUTDEV_FD_START 5
+#define FDS_MAX INPUTDEV_FD_START + INPUTDEV_MAX
+static struct pollfd fds[FDS_MAX];
 static enum filter_level flvl[FDS_MAX];
+
+static int g_timeout_sec = 30;
+static int pipefd[2];
+
 static bool was_active[FDS_MAX]; // true if it was the device that set inhibit
 static bool filtering_all;
 
+static bool g_paused;
 static bool g_verbose;
 #define PRN(...) do { if (g_verbose) { printf(__VA_ARGS__); } } while (0)
 
@@ -556,22 +557,59 @@ static void print_help(const char *execname)
 
 static void sig_handler(int sig)
 {
-    switch (sig) {
-    case SIGUSR1: g_paused = true; break;
-    case SIGUSR2: g_paused = false; break;
-    default: break;
+    int saved_errno = errno;
+    if (sig == SIGUSR1 || sig == SIGUSR2) {
+        if (write(pipefd[1], sig == SIGUSR1 ? "+" : "-", 1) && errno != EAGAIN) {
+            _exit(EXIT_FAILURE);
+        }
+    }
+    errno = saved_errno;
+}
+
+static void init_signals(void)
+{
+    if (pipe(pipefd) == -1) {
+        perror("pipe");
+        exit(EXIT_FAILURE);
+    }
+    int flags = fcntl(pipefd[0], F_GETFL);
+    fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+    flags = fcntl(pipefd[1], F_GETFL);
+    fcntl(pipefd[1], F_SETFL, flags | O_NONBLOCK);
+
+    struct sigaction sa = {
+        .sa_handler = sig_handler,
+        .sa_flags = SA_RESTART,
+    };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGUSR2, &sa, NULL);
+}
+
+static void process_signals(void)
+{
+    bool orig_paused = g_paused;
+    char buf[64];
+    for (;;) {
+        ssize_t r = nk_posix_read(pipefd[0], buf, sizeof buf);
+        if (r <= 0) break;
+        for (ssize_t i = 0; i < r; ++i) {
+            if (buf[i] == '+') g_paused = true;
+            else if (buf[i] == '-') g_paused = false;
+        }
+    }
+    if (g_paused == orig_paused) return;
+    if (g_paused) {
+        PRN("~ pausing anti-idle\n");
+        if (wl_ctx.display && wl_ctx.want_inhibit)
+            wayland_set_inhibited(&wl_ctx, false);
+    } else {
+        PRN("~ resuming anti-idle\n");
     }
 }
 
 int main(int argc, char *argv[])
 {
-    struct sigaction sig = { .sa_handler = sig_handler };
-    sigemptyset(&sig.sa_mask);
-    sigaction(SIGUSR1, &sig, NULL);
-    sigaction(SIGUSR2, &sig, NULL);
-
-    for (int i = 0; i < FDS_MAX; ++i) fds[i].fd = -1;
-
     static const struct option long_options[] = {
         {"timeout", 1, NULL, 't'},
         {"verbose", 0, NULL, 'v'},
@@ -592,6 +630,11 @@ int main(int argc, char *argv[])
         default: break;
         }
     }
+
+    for (int i = 0; i < FDS_MAX; ++i) fds[i].fd = -1;
+    init_signals();
+    fds[4].fd = pipefd[0];
+    fds[4].events = POLLIN;
 
     struct udev *u = udev_new();
     struct udev_enumerate *enumerate = udev_enumerate_new(u);
@@ -641,6 +684,7 @@ poll_loop:
         if (ret == 0) continue;
         if (ret == -1 && errno != EINTR) abort();
         if (ret == -1 && errno == EINTR) goto wl_signal;
+        if (fds[4].revents) process_signals();
         if (fds[0].revents) {
             struct udev_device *dev;
             while ((dev = udev_monitor_receive_device(monitor))) udev_event(dev);
@@ -666,6 +710,8 @@ poll_loop:
         }
     }
     if (wl_ctx.display) wl_display_disconnect(wl_ctx.display);
+    close(pipefd[0]);
+    close(pipefd[1]);
     return 0;
 wl_disconnected:
     wayland_inhibit_destroy(&wl_ctx);
@@ -675,10 +721,6 @@ wl_disconnected:
             .it_value.tv_sec = 2 }, NULL);
     goto poll_loop;
 wl_signal:
-    if (wl_ctx.display) {
-        if (g_paused && wl_ctx.want_inhibit)
-            wayland_set_inhibited(&wl_ctx, false);
-        wl_display_cancel_read(wl_ctx.display);
-    }
+    if (wl_ctx.display) wl_display_cancel_read(wl_ctx.display);
     goto poll_loop;
 }
