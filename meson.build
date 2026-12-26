@@ -2,7 +2,7 @@ project('wl-input-anti-idle', 'c',
   default_options: ['c_std=c23', 'warning_level=3'],
   meson_version: '>=1.8.0',
   version: '1.0.0',
-  license: 'GPLv3')
+  license: 'MIT')
 
 add_project_arguments('-D_XOPEN_SOURCE=700', '-D_GNU_SOURCE', '-DPROG_VERSION="@0@"'.format(meson.project_version()),
                       '-fno-exceptions', '-Wimplicit-fallthrough', '-Wformat=2', '-Wformat-nonliteral', '-Wformat-security',
