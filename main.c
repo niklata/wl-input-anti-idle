@@ -545,7 +545,7 @@ static void print_help(const char *execname)
 {
     const char *p = strrchr(execname, '/');
     printf("wl-input-anti-idle v" PROG_VERSION "\n");
-    printf("Copyright 2026 Nicholas J. Kain, licensed under GPLv3\n");
+    printf("Copyright 2026 Nicholas J. Kain, licensed under MIT\n");
     printf("Usage: %s [options]\n", p ? p : execname);
     printf("\n");
     printf("Options:\n");
