@@ -31,7 +31,7 @@
 
 enum filter_level {
     FILTER_IDLE = 0, // so initialization is synchronized
-    FILTER_ALL, // conceptually level
+    FILTER_ALL, // conceptually should be level 0
     FILTER_ACTIVE,
 };
 
@@ -90,9 +90,13 @@ static struct wl_buffer *create_transparent_1x1_buffer(struct wl_shm *shm)
 {
     constexpr off_t size = 4;
     int fd = memfd_create("wl-inhibit-shm", MFD_CLOEXEC);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        perror("memfd_create");
+        return NULL;
+    }
 
     if (ftruncate(fd, size) < 0) {
+        perror("ftruncate");
         close(fd);
         return NULL;
     }
@@ -130,8 +134,8 @@ static void layer_surface_rebuild(struct wayland_ctx *ctx);
 
 static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *surface)
 {
-    struct wayland_ctx *ctx = data;
     (void)surface;
+    struct wayland_ctx *ctx = data;
 
     if (ctx->inhibitor) {
         zwp_idle_inhibitor_v1_destroy(ctx->inhibitor);
@@ -260,6 +264,10 @@ static bool wayland_inhibit_init(struct wayland_ctx *ctx)
 
     if (ctx->buffer || ctx->surface) abort();
     ctx->buffer = create_transparent_1x1_buffer(ctx->shm);
+    if (!ctx->buffer) {
+        fprintf(stderr, "Failed to create buffer for surface\n");
+        return false;
+    }
     ctx->surface = wl_compositor_create_surface(ctx->compositor);
 
     if (ctx->output_count > 0) {
@@ -370,9 +378,9 @@ static void init_filter_ev(size_t slot)
         .codes_ptr = (uint64_t)(uintptr_t)mask_bits,
     };
     int fd = fds[slot].fd;
+
     mask.type = EV_MSC; ioctl(fd, EVIOCSMASK, &mask);
     mask.type = EV_REL; ioctl(fd, EVIOCSMASK, &mask);
-
     filter_idle_ev(slot);
 }
 
